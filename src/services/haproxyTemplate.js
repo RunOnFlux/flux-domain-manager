@@ -92,7 +92,12 @@ frontend wwwhttp
 
 const httpsPrefix = `
 frontend wwwhttps
-#  option httplog
+  # Log only the requests that went wrong: a 5xx, a timeout, a client or server
+  # abort, a retry or a redispatch. Without this an app request that stalls
+  # leaves no trace on the node at all. Successful requests (the bulk, roughly
+  # 250k a day on a busy node) stay out of the log, so this adds a few MB a day.
+  option httplog
+  option dontlog-normal
   option forwardfor except 127.0.0.0/8
   http-response add-header Access-Control-Expose-Headers '*' unless { res.hdr(Access-Control-Expose-Headers) -m found }
   http-after-response add-header Access-Control-Allow-Origin "*" unless { res.hdr(Access-Control-Allow-Origin) -m found }

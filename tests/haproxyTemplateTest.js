@@ -167,4 +167,20 @@ describe('haproxyTemplate server-side sockets and minecraft apps', () => {
     expect(appsConfig).to.not.include('backend minecraftsrvapprunonfluxiobackend');
     expect(appsConfig).to.include('backend webappapprunonfluxiobackend');
   });
+
+  it('logs abnormal HTTPS requests only, and leaves TCP connection logging alone', () => {
+    const section = (cfg, header) => {
+      const start = cfg.indexOf(`\n${header}\n`);
+      expect(start, header).to.be.above(-1);
+      const next = cfg.slice(start + header.length + 2).search(/\n(frontend|backend|defaults|global|listen) /);
+      return next === -1 ? cfg.slice(start) : cfg.slice(start, start + header.length + 2 + next);
+    };
+    [mainConfig, appsConfig].forEach((cfg) => {
+      const https = section(cfg, 'frontend wwwhttps');
+      expect(https).to.match(/^\s*option httplog$/m);
+      expect(https).to.match(/^\s*option dontlog-normal$/m);
+      expect(section(cfg, 'defaults')).to.not.match(/^\s*option dontlog-normal$/m);
+    });
+    expect(section(appsConfig, 'frontend tcp_app_25565')).to.not.include('dontlog-normal');
+  });
 });

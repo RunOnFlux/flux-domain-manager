@@ -146,6 +146,12 @@ function getCustomConfigs(specifications, isGsyncthingApp) {
       ssl: true,
       mode: 'tcp',
     },
+    // Enterprise app: its compose is encrypted, so it is keyed by port and app
+    // name only. A plain TCP check kept an instance that accepted connections
+    // but never answered in rotation. `/` answers 404 on a healthy instance.
+    '5000.neshapersist3': {
+      healthcheck: ['option httpchk', 'http-check send meth GET uri /', 'http-check expect rstatus ^[234]'],
+    },
     '31443.nginx.ghostflux': {
       ssl: true,
       headers: ['http-request set-header X-Forwarded-For %[src]', 'http-request set-header X-Forwarded-Proto https', 'http-request set-header X-Real-IP %[src]', 'http-request set-header Host %[hdr(host)]'],
@@ -167,7 +173,11 @@ function getCustomConfigs(specifications, isGsyncthingApp) {
     for (const component of specifications.compose) {
       for (let i = 0; i < component.ports.length; i += 1) {
         const portName = `${component.ports[i]}.${component.name}.${specifications.name}`;
-        const appCustomConfig = customConfigs[portName] ? ({ ...defaultConfig, ...customConfigs[portName] }) : defaultConfig;
+        // Ports are unique across an app's components, so `<port>.<app>` names
+        // one component without knowing its name (enterprise specs are encrypted).
+        const appPortName = `${component.ports[i]}.${specifications.name}`;
+        const custom = customConfigs[portName] || customConfigs[appPortName];
+        const appCustomConfig = custom ? ({ ...defaultConfig, ...custom }) : defaultConfig;
         configs.push(appCustomConfig);
       }
     }

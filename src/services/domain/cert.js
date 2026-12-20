@@ -1,6 +1,5 @@
 /* eslint-disable no-restricted-syntax */
 const config = require('config');
-const dns = require('dns').promises;
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const util = require('util');
@@ -12,7 +11,8 @@ const {
   listDNSRecords, deleteDNSRecordCloudflare, deleteDNSRecordPDNS, createDNSRecord,
 } = require('./dns');
 const dnsCache = require('./dnsCache');
-const { getGroupIPs } = require('../rsync/config');
+const groupReach = require('./groupReach');
+const { createCertBackoff } = require('./certBackoff');
 
 const CERT_DIR = `/etc/ssl/${config.certFolder}`;
 const LETSENCRYPT_LIVE_DIR = '/etc/letsencrypt/live';
@@ -65,30 +65,15 @@ async function getCertDaysRemaining(domain) {
   }
 }
 
-// return array of IPv4 addresses to which a hostname is pointed
-// Uses dns.resolve4 (c-ares) instead of dns.lookup (libuv thread pool)
-// to avoid thread pool exhaustion under concurrent lookups
-async function dnsLookup(hostname) {
-  const timeoutPromise = new Promise((resolve) => {
-    setTimeout(resolve, 10000, []);
-  });
-  const dnsPromise = dns.resolve4(hostname).catch(() => []);
-  const result = await Promise.race([dnsPromise, timeoutPromise]);
-  return (result || []).map((address) => ({ address, family: 4 }));
-}
-
-async function isDomainPointedToThisGroup(hostname, FDMnameOrIP, myIP) {
+// A domain's first certificate is obtained only when its port-80 traffic
+// arrives at this balancer group.
+async function domainReachesThisGroup(hostname, FDMnameOrIP, myIP) {
   try {
     if (!FDMnameOrIP) {
       return false;
     }
-    const groupIPs = new Set(getGroupIPs());
-    groupIPs.add(FDMnameOrIP);
-    if (myIP) groupIPs.add(myIP);
-
-    const dnsLookupdRecords = await dnsLookup(hostname);
-    const pointedToGroup = dnsLookupdRecords.find((record) => groupIPs.has(record.address));
-    return !!pointedToGroup;
+    const { via } = await groupReach.check(hostname, [FDMnameOrIP, myIP]);
+    return via !== null;
   } catch (error) {
     log.warn(error);
     return false;
@@ -150,99 +135,149 @@ async function checkAndAdjustDNSrecordForDomain(domain, myFDMnameORip) {
   }
 }
 
-// Phase 1: Parallel check to determine what action each domain needs
-async function checkDomainAction(appDomain, type, fdmOrIP, myIP) {
-  try {
-    if (appDomain === 'ethereumnodelight.app.runonflux.io') return { domain: appDomain, action: 'skip' };
-    if (appDomain.length > 64) return { domain: appDomain, action: 'skip', reason: 'too long' };
-
-    const isAutomated = type === DOMAIN_TYPE.CUSTOM ? config.automateCertificates : config.automateCertificatesForFDMdomains;
-    if (!isAutomated && !config.manageCertificateOnly) return { domain: appDomain, action: 'skip' };
-
-    const isCertificatePresent = await checkCertificatePresetForDomain(appDomain);
-
-    if (!isCertificatePresent) {
-      // No cert — check DNS (with cache)
-      if (!dnsCache.shouldCheckDomain(appDomain)) {
-        return { domain: appDomain, action: 'skip', reason: 'dns backoff' };
-      }
-      const domainIsPointedCorrectly = await isDomainPointedToThisGroup(appDomain, fdmOrIP, myIP);
-      if (!domainIsPointedCorrectly) {
-        dnsCache.recordFailure(appDomain);
-        return { domain: appDomain, action: 'skip', reason: 'dns not pointed' };
-      }
-      dnsCache.recordSuccess(appDomain);
-      return { domain: appDomain, action: 'obtain' };
-    }
-
-    // Cert exists — check if renewal needed (expired or expiring within 30 days)
-    const daysRemaining = await getCertDaysRemaining(appDomain);
-    if (daysRemaining !== null && daysRemaining < 30) {
-      return { domain: appDomain, action: 'renew', daysRemaining: Math.round(daysRemaining) };
-    }
-    return { domain: appDomain, action: 'skip' };
-  } catch (error) {
-    log.warn(`Error checking ${appDomain}: ${error.message}`);
-    return { domain: appDomain, action: 'skip' };
-  }
+function formatHours(ms) {
+  return `${Math.round(ms / (60 * 60 * 1000))}h`;
 }
 
-async function executeCertificateOperations(domains, type, fdmOrIP, myIP) {
-  try {
-    // Phase 1: DNS adjustments (sequential, only for FDM type)
-    if (type === DOMAIN_TYPE.FDM && config.adjustFDMdomains) {
-      for (const appDomain of domains) {
-        // eslint-disable-next-line no-await-in-loop
-        const wasDomainAdjusted = await checkAndAdjustDNSrecordForDomain(appDomain, fdmOrIP);
-        if (wasDomainAdjusted) {
-          log.info(`Domain ${appDomain} was adjusted on DNS`);
-          // eslint-disable-next-line no-await-in-loop
-          await serviceHelper.timeout(1 * 1000);
-        }
+/**
+ * The certificate pass over a list of domains.
+ *
+ * @param {{
+ *   certificatePresent?: (domain: string) => Promise<boolean>,
+ *   daysRemaining?: (domain: string) => Promise<number|null>,
+ *   reachesGroup?: (domain: string, fdmOrIP: string, myIP: string) => Promise<boolean>,
+ *   obtain?: (domain: string) => Promise<void>,
+ *   backoff?: ReturnType<typeof createCertBackoff>,
+ * }} [collaborators]
+ */
+function createCertificateOperations(collaborators = {}) {
+  const certificatePresent = collaborators.certificatePresent || checkCertificatePresetForDomain;
+  const daysRemainingOf = collaborators.daysRemaining || getCertDaysRemaining;
+  const reachesGroup = collaborators.reachesGroup || domainReachesThisGroup;
+  const obtain = collaborators.obtain || obtainDomainCertificate;
+  const backoff = collaborators.backoff || createCertBackoff();
+
+  // Phase 1: Parallel check to determine what action each domain needs
+  async function checkDomainAction(appDomain, type, fdmOrIP, myIP) {
+    try {
+      if (appDomain === 'ethereumnodelight.app.runonflux.io') return { domain: appDomain, action: 'skip' };
+      if (appDomain.length > 64) return { domain: appDomain, action: 'skip', reason: 'too long' };
+
+      const isAutomated = type === DOMAIN_TYPE.CUSTOM ? config.automateCertificates : config.automateCertificatesForFDMdomains;
+      if (!isAutomated && !config.manageCertificateOnly) return { domain: appDomain, action: 'skip' };
+
+      // A domain whose last request failed is not looked at again until it may be asked for.
+      if (!backoff.mayRequest(appDomain)) {
+        return { domain: appDomain, action: 'skip', reason: 'cert backoff' };
       }
-    }
 
-    // Phase 2: Parallel checks to determine actions
-    const checkTasks = domains.map(
-      (domain) => () => checkDomainAction(domain, type, fdmOrIP, myIP),
-    );
-    const results = await serviceHelper.runWithConcurrency(checkTasks, CONCURRENCY_LIMIT);
+      const isCertificatePresent = await certificatePresent(appDomain);
 
-    const actions = results
-      .filter((r) => r.status === 'fulfilled')
-      .map((r) => r.value);
-
-    // Phase 3: Sequential certbot calls for domains that need certs
-    for (const result of actions) {
-      try {
-        if (result.action === 'obtain') {
-          log.info(`Obtaining certificate for ${result.domain}`);
-          // eslint-disable-next-line no-await-in-loop
-          await obtainDomainCertificate(result.domain);
-        } else if (result.action === 'renew') {
-          log.info(`Renewing certificate for ${result.domain} (${result.daysRemaining} days remaining)`);
-          // eslint-disable-next-line no-await-in-loop
-          await obtainDomainCertificate(result.domain);
+      if (!isCertificatePresent) {
+        // No cert — check the domain reaches this group (with cache)
+        if (!dnsCache.shouldCheckDomain(appDomain)) {
+          return { domain: appDomain, action: 'skip', reason: 'dns backoff' };
         }
-      } catch (error) {
-        log.warn(`Cert operation failed for ${result.domain}: ${error.message}`);
+        const domainReachesGroup = await reachesGroup(appDomain, fdmOrIP, myIP);
+        if (!domainReachesGroup) {
+          dnsCache.recordFailure(appDomain);
+          return { domain: appDomain, action: 'skip', reason: 'dns not pointed' };
+        }
+        dnsCache.recordSuccess(appDomain);
+        return { domain: appDomain, action: 'obtain' };
       }
-    }
 
-    const obtained = actions.filter((a) => a.action === 'obtain').length;
-    const renewed = actions.filter((a) => a.action === 'renew').length;
-    const skippedDns = actions.filter((a) => a.reason === 'dns backoff').length;
-    const certsChanged = obtained > 0 || renewed > 0;
-    if (obtained || renewed || skippedDns) {
-      log.info(`Cert ops: ${obtained} obtained, ${renewed} renewed, ${skippedDns} skipped (dns backoff), ${dnsCache.getCacheSize()} cached failures`);
+      // Cert exists — check if renewal needed (expired or expiring within 30 days)
+      const daysRemaining = await daysRemainingOf(appDomain);
+      if (daysRemaining !== null && daysRemaining < 30) {
+        return { domain: appDomain, action: 'renew', daysRemaining: Math.round(daysRemaining) };
+      }
+      return { domain: appDomain, action: 'skip' };
+    } catch (error) {
+      log.warn(`Error checking ${appDomain}: ${error.message}`);
+      return { domain: appDomain, action: 'skip' };
     }
-
-    return { success: true, certsChanged };
-  } catch (error) {
-    log.error(error);
-    return { success: false, certsChanged: false };
   }
+
+  // Asks for one certificate. Returns whether a new one was written.
+  async function requestCertificate(result) {
+    if (result.action === 'obtain') {
+      log.info(`Obtaining certificate for ${result.domain}`);
+    } else {
+      log.info(`Renewing certificate for ${result.domain} (${result.daysRemaining} days remaining)`);
+    }
+    try {
+      await obtain(result.domain);
+      backoff.recordSuccess(result.domain);
+      return true;
+    } catch (error) {
+      const { failures, retryInMs } = backoff.recordFailure(result.domain);
+      log.warn(`Cert operation failed for ${result.domain} (${failures} in a row, next attempt in ${formatHours(retryInMs)}): ${error.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * @returns {Promise<{ success: boolean, certsChanged: boolean }>} `certsChanged`
+   *   is true when at least one certificate was written
+   */
+  async function executeCertificateOperations(domains, type, fdmOrIP, myIP) {
+    try {
+      // Phase 1: DNS adjustments (sequential, only for FDM type)
+      if (type === DOMAIN_TYPE.FDM && config.adjustFDMdomains) {
+        for (const appDomain of domains) {
+          // eslint-disable-next-line no-await-in-loop
+          const wasDomainAdjusted = await checkAndAdjustDNSrecordForDomain(appDomain, fdmOrIP);
+          if (wasDomainAdjusted) {
+            log.info(`Domain ${appDomain} was adjusted on DNS`);
+            // eslint-disable-next-line no-await-in-loop
+            await serviceHelper.timeout(1 * 1000);
+          }
+        }
+      }
+
+      // Phase 2: Parallel checks to determine actions
+      const checkTasks = domains.map(
+        (domain) => () => checkDomainAction(domain, type, fdmOrIP, myIP),
+      );
+      const results = await serviceHelper.runWithConcurrency(checkTasks, CONCURRENCY_LIMIT);
+
+      const actions = results
+        .filter((r) => r.status === 'fulfilled')
+        .map((r) => r.value);
+
+      // Phase 3: Sequential certbot calls for domains that need certs
+      const written = { obtain: 0, renew: 0 };
+      let failed = 0;
+      for (const result of actions) {
+        if (result.action === 'obtain' || result.action === 'renew') {
+          // eslint-disable-next-line no-await-in-loop
+          if (await requestCertificate(result)) {
+            written[result.action] += 1;
+          } else {
+            failed += 1;
+          }
+        }
+      }
+
+      const skippedDns = actions.filter((a) => a.reason === 'dns backoff').length;
+      const skippedCert = actions.filter((a) => a.reason === 'cert backoff').length;
+      const certsChanged = written.obtain > 0 || written.renew > 0;
+      if (certsChanged || failed || skippedDns || skippedCert) {
+        log.info(`Cert ops: ${written.obtain} obtained, ${written.renew} renewed, ${failed} failed, ${skippedDns} skipped (dns backoff), ${skippedCert} skipped (cert backoff), ${dnsCache.getCacheSize()} cached failures`);
+      }
+
+      return { success: true, certsChanged };
+    } catch (error) {
+      log.error(error);
+      return { success: false, certsChanged: false };
+    }
+  }
+
+  return { executeCertificateOperations };
 }
+
+const { executeCertificateOperations } = createCertificateOperations();
 
 function shouldRemoveStaleCert(daysRemaining) {
   if (daysRemaining === null) return false;
@@ -278,6 +313,7 @@ async function cleanupStaleCerts() {
 }
 
 module.exports = {
+  createCertificateOperations,
   executeCertificateOperations,
   cleanupStaleCerts,
   shouldRemoveStaleCert,

@@ -2,12 +2,12 @@
 
 /* eslint-disable no-console */
 
-const dns = require('dns').promises;
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const { execSync } = require('child_process');
 const config = require('config');
 const { getGroupIPs, getGroupPeerIPs } = require('./src/services/rsync/config');
+const groupReach = require('./src/services/domain/groupReach');
 
 const CERT_DIR = `/etc/ssl/${config.certFolder}`;
 const LETSENCRYPT_LIVE_DIR = '/etc/letsencrypt/live';
@@ -20,24 +20,21 @@ if (!domain) {
   process.exit(1);
 }
 
-async function dnsCheck() {
-  const groupIPs = new Set(getGroupIPs());
-  console.log(`Group IPs: ${[...groupIPs].join(', ')}`);
+async function reachCheck() {
+  console.log(`Group IPs: ${getGroupIPs().join(', ')}`);
 
-  try {
-    const ips = await dns.resolve4(domain);
-    console.log(`DNS resolves to: ${ips.join(', ')}`);
-    const match = ips.find((ip) => groupIPs.has(ip));
-    if (match) {
-      console.log(`DNS pointed to this group (${match})`);
-      return true;
-    }
-    console.log('DNS NOT pointed to this group');
-    return false;
-  } catch (err) {
-    console.log(`DNS lookup failed: ${err.code}`);
-    return false;
+  const { addresses, via } = await groupReach.check(domain);
+  console.log(addresses.length ? `DNS resolves to: ${addresses.join(', ')}` : 'DNS has no A record');
+  if (via === 'dns') {
+    console.log('DNS pointed to this group');
+    return true;
   }
+  if (via === 'http') {
+    console.log('DNS is not this group, but HTTP to the domain is answered by this group (proxied)');
+    return true;
+  }
+  console.log('Domain does NOT reach this group: DNS is not this group and HTTP to it is not answered by this group');
+  return false;
 }
 
 async function checkPem() {
@@ -123,8 +120,8 @@ function obtainCert() {
 (async () => {
   console.log(`\n=== get-cert: ${domain} ===\n`);
 
-  // DNS check
-  const dnsOk = await dnsCheck();
+  // Reach check
+  const reaches = await reachCheck();
   console.log('');
 
   // PEM check
@@ -136,8 +133,8 @@ function obtainCert() {
   console.log('');
 
   // Decision
-  if (!dnsOk) {
-    console.log('Domain does not point to this group. Cannot obtain cert.');
+  if (!reaches) {
+    console.log('Domain does not reach this group. Cannot obtain cert.');
     process.exit(1);
   }
 

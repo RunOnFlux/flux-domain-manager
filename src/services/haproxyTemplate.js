@@ -8,6 +8,7 @@ const log = require('../lib/log');
 const { cmdAsync, TEMP_HAPROXY_CONFIG, HAPROXY_CONFIG } = require('./constants');
 const { matchRule } = require('./serviceHelper');
 const { getPrimaryIP } = require('./rsync/config');
+const { PROBE_PATH } = require('./domain/groupReach');
 const { reloadAndVerify, formatFailure } = require('./haproxyReload');
 const alerts = require('./alertService');
 const { isHaproxyTimeout } = require('./application/timeout');
@@ -88,7 +89,10 @@ frontend wwwhttp
 
   acl letsencrypt-acl path_beg /.well-known/acme-challenge/
   acl cloudflare-flux-acl path_beg /.well-known/pki-validation/
+  acl domain-check-acl path ${PROBE_PATH}
   redirect scheme https if !letsencrypt-acl !cloudflare-flux-acl
+  # The probe path is inside the challenge directory: its rule comes first.
+  use_backend cloudflare-flux-backend if domain-check-acl
   use_backend letsencrypt-backend if letsencrypt-acl
   use_backend cloudflare-flux-backend if cloudflare-flux-acl
 `;

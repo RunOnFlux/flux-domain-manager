@@ -1,6 +1,5 @@
 /* eslint-disable no-restricted-syntax */
 const config = require('config');
-const dns = require('dns').promises;
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const util = require('util');
@@ -12,7 +11,7 @@ const {
   listDNSRecords, deleteDNSRecordCloudflare, deleteDNSRecordPDNS, createDNSRecord,
 } = require('./dns');
 const dnsCache = require('./dnsCache');
-const { getGroupIPs } = require('../rsync/config');
+const groupReach = require('./groupReach');
 
 const CERT_DIR = `/etc/ssl/${config.certFolder}`;
 const LETSENCRYPT_LIVE_DIR = '/etc/letsencrypt/live';
@@ -65,30 +64,15 @@ async function getCertDaysRemaining(domain) {
   }
 }
 
-// return array of IPv4 addresses to which a hostname is pointed
-// Uses dns.resolve4 (c-ares) instead of dns.lookup (libuv thread pool)
-// to avoid thread pool exhaustion under concurrent lookups
-async function dnsLookup(hostname) {
-  const timeoutPromise = new Promise((resolve) => {
-    setTimeout(resolve, 10000, []);
-  });
-  const dnsPromise = dns.resolve4(hostname).catch(() => []);
-  const result = await Promise.race([dnsPromise, timeoutPromise]);
-  return (result || []).map((address) => ({ address, family: 4 }));
-}
-
-async function isDomainPointedToThisGroup(hostname, FDMnameOrIP, myIP) {
+// A domain's first certificate is obtained only when its port-80 traffic
+// arrives at this balancer group.
+async function domainReachesThisGroup(hostname, FDMnameOrIP, myIP) {
   try {
     if (!FDMnameOrIP) {
       return false;
     }
-    const groupIPs = new Set(getGroupIPs());
-    groupIPs.add(FDMnameOrIP);
-    if (myIP) groupIPs.add(myIP);
-
-    const dnsLookupdRecords = await dnsLookup(hostname);
-    const pointedToGroup = dnsLookupdRecords.find((record) => groupIPs.has(record.address));
-    return !!pointedToGroup;
+    const { via } = await groupReach.check(hostname, [FDMnameOrIP, myIP]);
+    return via !== null;
   } catch (error) {
     log.warn(error);
     return false;
@@ -162,12 +146,12 @@ async function checkDomainAction(appDomain, type, fdmOrIP, myIP) {
     const isCertificatePresent = await checkCertificatePresetForDomain(appDomain);
 
     if (!isCertificatePresent) {
-      // No cert — check DNS (with cache)
+      // No cert — check the domain reaches this group (with cache)
       if (!dnsCache.shouldCheckDomain(appDomain)) {
         return { domain: appDomain, action: 'skip', reason: 'dns backoff' };
       }
-      const domainIsPointedCorrectly = await isDomainPointedToThisGroup(appDomain, fdmOrIP, myIP);
-      if (!domainIsPointedCorrectly) {
+      const domainReachesGroup = await domainReachesThisGroup(appDomain, fdmOrIP, myIP);
+      if (!domainReachesGroup) {
         dnsCache.recordFailure(appDomain);
         return { domain: appDomain, action: 'skip', reason: 'dns not pointed' };
       }

@@ -183,4 +183,25 @@ describe('haproxyTemplate server-side sockets and minecraft apps', () => {
     });
     expect(section(appsConfig, 'frontend tcp_app_25565')).to.not.include('dontlog-normal');
   });
+
+  it('answers ACME challenges and the certificate probe over https, before any app rule', () => {
+    [mainConfig, appsConfig].forEach((cfg) => {
+      const start = cfg.indexOf('\nfrontend wwwhttps\n');
+      expect(start).to.be.above(-1);
+      const https = cfg.slice(start, start + 20 + cfg.slice(start + 20).search(/\n(frontend|backend) /));
+      const acme = https.indexOf('use_backend letsencrypt-backend if letsencrypt-acl');
+      const probe = https.indexOf('use_backend cloudflare-flux-backend if fdm-probe-path');
+      expect(https).to.match(/^\s*acl letsencrypt-acl path_beg \/\.well-known\/acme-challenge\/$/m);
+      expect(https).to.match(/^\s*acl fdm-probe-path path \/\.well-known\/pki-validation\/fdm-probe$/m);
+      expect(acme).to.be.above(-1);
+      expect(probe).to.be.above(-1);
+      const firstOther = https.search(/^\s*use_backend (?!letsencrypt-backend if letsencrypt-acl|cloudflare-flux-backend if fdm-probe-path|fdm-api-backend)/m);
+      if (firstOther !== -1) {
+        expect(acme).to.be.below(firstOther);
+        expect(probe).to.be.below(firstOther);
+      }
+      expect(cfg).to.include('\nbackend letsencrypt-backend\n');
+      expect(cfg).to.include('\nbackend cloudflare-flux-backend\n');
+    });
+  });
 });

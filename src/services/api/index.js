@@ -3,6 +3,8 @@ const { listDNSRecords } = require('../domain/dns');
 const serviceHelper = require('../serviceHelper');
 const log = require('../../lib/log');
 const domainService = require('../domainService');
+const ipService = require('../ipService');
+const { probeBody } = require('../domain/proxyProbe');
 
 const recordsCollection = config.database.mainDomain.collections.records;
 
@@ -45,6 +47,18 @@ async function pkiValidation(req, res) {
   } catch (error) {
     res.status(404).send('Not found!');
   }
+}
+
+// The certificate service on the group's primary asks for this through a
+// custom domain behind Cloudflare to learn which FDM the domain reaches.
+function fdmProbe(req, res) {
+  res.set('Cache-Control', 'no-store');
+  const ip = ipService.localIP();
+  if (!ip) {
+    res.status(503).type('text/plain').send('public IP not known yet');
+    return;
+  }
+  res.type('text/plain').send(probeBody(ip));
 }
 
 function getAppIpsAPI(req, res) {
@@ -99,5 +113,6 @@ module.exports = {
   getAllRecordsDBAPI,
   listDNSRecordsAPI,
   pkiValidation,
+  fdmProbe,
   getAppIpsAPI,
 };

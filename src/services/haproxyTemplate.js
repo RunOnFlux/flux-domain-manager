@@ -121,6 +121,17 @@ const httpsFdmApiPrefix = `
   use_backend fdm-api-backend if fdm-domain fdm-api-path
 `;
 
+// Let's Encrypt follows a redirect from port 80 to https, which Cloudflare's
+// "Always Use HTTPS" sends, so ACME challenges, and the certificate service's
+// probe for custom domains behind Cloudflare (domain/proxyProbe), are answered
+// over https too. The backends are defined in every generated config.
+const httpsCertificateRouting = `
+  acl letsencrypt-acl path_beg /.well-known/acme-challenge/
+  acl fdm-probe-path path /.well-known/pki-validation/fdm-probe
+  use_backend letsencrypt-backend if letsencrypt-acl
+  use_backend cloudflare-flux-backend if fdm-probe-path
+`;
+
 const certificatePrefix = '  bind *:443 ssl ';
 
 const certificatesSuffix = ''; // 'ciphers kEECDH+aRSA+AES:kRSA+AES:+AES256:RC4-SHA:!kEDH:!LOW:!EXP:!MD5:!aNULL:!eNULL no-sslv3';
@@ -205,7 +216,7 @@ ${redirects}
 ${tcpConfig}
 
 ${httpsPrefix}${certificatePrefix}${createCertificatesPaths(domains)}${certificatesSuffix} ${h2Suffix}
-${httpsFdmApiPrefix}
+${httpsFdmApiPrefix}${httpsCertificateRouting}
 
 ${acls}
 ${usebackends}

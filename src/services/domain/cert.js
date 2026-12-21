@@ -12,6 +12,8 @@ const {
   listDNSRecords, deleteDNSRecordCloudflare, deleteDNSRecordPDNS, createDNSRecord,
 } = require('./dns');
 const dnsCache = require('./dnsCache');
+const issueBackoff = require('./issueBackoff');
+const proxyProbe = require('./proxyProbe');
 const { getGroupIPs } = require('../rsync/config');
 
 const CERT_DIR = `/etc/ssl/${config.certFolder}`;
@@ -86,9 +88,21 @@ async function isDomainPointedToThisGroup(hostname, FDMnameOrIP, myIP) {
     groupIPs.add(FDMnameOrIP);
     if (myIP) groupIPs.add(myIP);
 
-    const dnsLookupdRecords = await dnsLookup(hostname);
-    const pointedToGroup = dnsLookupdRecords.find((record) => groupIPs.has(record.address));
-    return !!pointedToGroup;
+    const addresses = (await dnsLookup(hostname)).map((record) => record.address);
+    if (addresses.some((address) => groupIPs.has(address))) {
+      return true;
+    }
+    // Behind Cloudflare's proxy the A records are Cloudflare's: ask through the
+    // domain which FDM answers it.
+    if (!proxyProbe.allCloudflare(addresses)) {
+      return false;
+    }
+    const answeredBy = await proxyProbe.probeThroughProxy(hostname, addresses[0]);
+    if (answeredBy && groupIPs.has(answeredBy)) {
+      log.info(`${hostname} is behind Cloudflare and reaches this FDM group (answered by ${answeredBy})`);
+      return true;
+    }
+    return false;
   } catch (error) {
     log.warn(error);
     return false;
@@ -162,6 +176,9 @@ async function checkDomainAction(appDomain, type, fdmOrIP, myIP) {
     const isCertificatePresent = await checkCertificatePresetForDomain(appDomain);
 
     if (!isCertificatePresent) {
+      if (!issueBackoff.shouldTry(appDomain)) {
+        return { domain: appDomain, action: 'skip', reason: 'issue backoff' };
+      }
       // No cert — check DNS (with cache)
       if (!dnsCache.shouldCheckDomain(appDomain)) {
         return { domain: appDomain, action: 'skip', reason: 'dns backoff' };
@@ -178,6 +195,9 @@ async function checkDomainAction(appDomain, type, fdmOrIP, myIP) {
     // Cert exists — check if renewal needed (expired or expiring within 30 days)
     const daysRemaining = await getCertDaysRemaining(appDomain);
     if (daysRemaining !== null && daysRemaining < 30) {
+      if (!issueBackoff.shouldTry(appDomain)) {
+        return { domain: appDomain, action: 'skip', reason: 'issue backoff' };
+      }
       return { domain: appDomain, action: 'renew', daysRemaining: Math.round(daysRemaining) };
     }
     return { domain: appDomain, action: 'skip' };
@@ -224,17 +244,22 @@ async function executeCertificateOperations(domains, type, fdmOrIP, myIP) {
           // eslint-disable-next-line no-await-in-loop
           await obtainDomainCertificate(result.domain);
         }
+        if (result.action === 'obtain' || result.action === 'renew') {
+          issueBackoff.recordSuccess(result.domain);
+        }
       } catch (error) {
         log.warn(`Cert operation failed for ${result.domain}: ${error.message}`);
+        issueBackoff.recordFailure(result.domain);
       }
     }
 
     const obtained = actions.filter((a) => a.action === 'obtain').length;
     const renewed = actions.filter((a) => a.action === 'renew').length;
     const skippedDns = actions.filter((a) => a.reason === 'dns backoff').length;
+    const skippedIssue = actions.filter((a) => a.reason === 'issue backoff').length;
     const certsChanged = obtained > 0 || renewed > 0;
-    if (obtained || renewed || skippedDns) {
-      log.info(`Cert ops: ${obtained} obtained, ${renewed} renewed, ${skippedDns} skipped (dns backoff), ${dnsCache.getCacheSize()} cached failures`);
+    if (obtained || renewed || skippedDns || skippedIssue) {
+      log.info(`Cert ops: ${obtained} obtained, ${renewed} renewed, ${skippedDns} skipped (dns backoff), ${skippedIssue} skipped (failed before, waiting), ${dnsCache.getCacheSize()} cached failures`);
     }
 
     return { success: true, certsChanged };

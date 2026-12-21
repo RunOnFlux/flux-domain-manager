@@ -11,6 +11,10 @@ module.exports = (app) => {
   app.get('/listrecords', cache('5 minutes'), (req, res) => {
     apiService.listDNSRecordsAPI(req, res);
   });
+  // Before the generic route below, which answers every id with a fixed token.
+  app.get('/.well-known/pki-validation/fdm-probe', (req, res) => {
+    apiService.fdmProbe(req, res);
+  });
   app.get('/.well-known/pki-validation/:id?', cache('5 minutes'), (req, res) => {
     apiService.pkiValidation(req, res);
   });

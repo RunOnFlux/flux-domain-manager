@@ -146,6 +146,8 @@ function createGroupReach(options) {
     if (addresses.some((address) => own.has(address))) {
       return { addresses, via: 'dns' };
     }
+    // A group with no addresses has a blank identity, which any blank page matches.
+    if (!identity) return { addresses, via: null };
     const candidates = addresses.filter(isPublicIPv4).slice(0, MAX_PROBED_ADDRESSES);
     // eslint-disable-next-line no-restricted-syntax -- one address at a time, stopping at the first that answers
     for (const address of candidates) {

@@ -14,10 +14,10 @@ const GROUP = ['5.39.57.42', '146.190.83.190', '5.161.211.14'];
 const OTHER_GROUP = ['5.39.57.45', '146.190.105.10', '5.161.81.155'];
 const PROXY = ['104.21.33.96', '172.67.189.129'];
 
-function harness({ records = {}, answers = {} } = {}) {
+function harness({ records = {}, answers = {}, groupIPs = GROUP } = {}) {
   const probed = [];
   const reach = createGroupReach({
-    groupIPs: GROUP,
+    groupIPs,
     resolve: async (hostname) => records[hostname] || [],
     probe: async (address, hostname) => {
       probed.push({ address, hostname });
@@ -107,6 +107,16 @@ describe('groupReach', () => {
     it('does not reach, and probes nothing, when the hostname has no A record', async () => {
       const { reach, probed } = harness();
       expect(await reach.check('gone.example.com')).to.deep.equal({ addresses: [], via: null });
+      expect(probed).to.deep.equal([]);
+    });
+
+    it('does not reach, and probes nothing, when the group has no addresses', async () => {
+      const { reach, probed } = harness({
+        groupIPs: [],
+        records: { 'www.example.com': PROXY },
+        answers: { [PROXY[0]]: '', [PROXY[1]]: '' },
+      });
+      expect(await reach.check('www.example.com')).to.deep.equal({ addresses: PROXY, via: null });
       expect(probed).to.deep.equal([]);
     });
 

@@ -50,7 +50,8 @@ describe('groupReach', () => {
     it('rejects private, loopback, link-local, shared, reserved and non-IPv4 addresses', () => {
       [
         '10.100.0.157', '127.0.0.1', '169.254.169.254', '172.16.0.1', '172.31.255.255', '192.168.1.1',
-        '100.64.0.1', '0.0.0.0', '198.18.0.1', '224.0.0.1', '255.255.255.255', '::1', 'example.com', '',
+        '100.64.0.1', '0.0.0.0', '198.18.0.1', '224.0.0.1', '255.255.255.255',
+        '192.88.99.1', '192.0.2.1', '198.51.100.1', '203.0.113.1', '::1', 'example.com', '',
       ].forEach((address) => {
         expect(isPublicIPv4(address), address).to.equal(false);
       });
@@ -131,7 +132,7 @@ describe('groupReach', () => {
     });
 
     it('probes at most four addresses of a hostname', async () => {
-      const many = ['198.51.100.1', '198.51.100.2', '198.51.100.3', '198.51.100.4', '198.51.100.5', '198.51.100.6'];
+      const many = ['104.21.0.1', '104.21.0.2', '104.21.0.3', '104.21.0.4', '104.21.0.5', '104.21.0.6'];
       const { reach, probed } = harness({ records: { 'wide.example.com': many } });
       expect((await reach.check('wide.example.com')).via).to.equal(null);
       expect(probed.map((p) => p.address)).to.deep.equal(many.slice(0, 4));

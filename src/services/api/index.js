@@ -1,5 +1,6 @@
 const config = require('config');
 const { listDNSRecords } = require('../domain/dns');
+const groupReach = require('../domain/groupReach');
 const serviceHelper = require('../serviceHelper');
 const log = require('../../lib/log');
 const domainService = require('../domainService');
@@ -45,6 +46,12 @@ async function pkiValidation(req, res) {
   } catch (error) {
     res.status(404).send('Not found!');
   }
+}
+
+// Answers the probe a balancer of this group sends through a custom domain; a
+// proxy in front must not serve it from cache.
+function domainCheck(req, res) {
+  res.set('Cache-Control', 'no-store').type('text/plain').send(groupReach.identity);
 }
 
 function getAppIpsAPI(req, res) {
@@ -99,5 +106,6 @@ module.exports = {
   getAllRecordsDBAPI,
   listDNSRecordsAPI,
   pkiValidation,
+  domainCheck,
   getAppIpsAPI,
 };

@@ -75,7 +75,7 @@ module.exports = {
 ## Application Overview
 
 Prerequisites: 
-- Nodejs 14+
+- Nodejs 22+
 - haproxy
 - mongodb 4+
 - certbot
